@@ -10,14 +10,16 @@ DATA=${XDG_DATA_HOME:-$HOME/.local/share}
 DESKTOP=$DATA/applications/$APP_ID.desktop
 ICON=$DATA/icons/hicolor/scalable/apps/$APP_ID.svg
 SYMBOLIC=$DATA/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg
+MIME=$DATA/mime/packages/$APP_ID.xml
 
 refresh() {
     update-desktop-database -q "$DATA/applications" 2>/dev/null || true
+    update-mime-database "$DATA/mime" 2>/dev/null || true
     gtk-update-icon-cache -q -t -f "$DATA/icons/hicolor" 2>/dev/null || true
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$DESKTOP" "$ICON" "$SYMBOLIC"
+    rm -f "$DESKTOP" "$ICON" "$SYMBOLIC" "$MIME"
     refresh
     echo "Removed the Porthole launcher and icons."
     exit 0
@@ -29,11 +31,10 @@ if [ ! -x "$BINARY" ]; then
     exit 1
 fi
 
-mkdir -p "$(dirname "$DESKTOP")" "$(dirname "$ICON")" "$(dirname "$SYMBOLIC")"
-# .rdp files and rdp:// links aren't handled yet, so don't claim them.
-sed -e "s|^Exec=porthole|Exec=$BINARY|" -e '/^MimeType=/d' \
-    "$ROOT/app/data/$APP_ID.desktop" > "$DESKTOP"
+mkdir -p "$(dirname "$DESKTOP")" "$(dirname "$ICON")" "$(dirname "$SYMBOLIC")" "$(dirname "$MIME")"
+sed -e "s|^Exec=porthole|Exec=$BINARY|" "$ROOT/app/data/$APP_ID.desktop" > "$DESKTOP"
 cp "$ROOT/app/data/icons/hicolor/scalable/apps/$APP_ID.svg" "$ICON"
 cp "$ROOT/app/data/icons/hicolor/symbolic/apps/$APP_ID-symbolic.svg" "$SYMBOLIC"
+cp "$ROOT/app/data/$APP_ID.mime.xml" "$MIME"
 refresh
 echo "Installed the Porthole launcher ($DESKTOP)."

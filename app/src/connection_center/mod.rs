@@ -10,9 +10,10 @@ use gtk4 as gtk;
 use gtk4::{gio, glib};
 use libadwaita as adw;
 use porthole_core::Credentials;
-use porthole_store::{Layout, Pc, Settings, SortOrder, Uuid, keyring};
+use porthole_store::{Layout, Pc, Settings, SortOrder, Uuid, keyring, rdp};
 
-use crate::dialogs;
+use crate::Open;
+use crate::dialogs::{self, RdpChoice};
 use crate::session_window::{SessionWindow, Target};
 
 pub struct ConnectionCenter;
@@ -536,8 +537,9 @@ async fn remove(state: State, pc: Pc) {
     refresh(&state);
 }
 
-/// Handles a (re)launch: show the main window and, if an address was given, start connecting.
-pub fn launch(app: &adw::Application, launch: crate::Launch) {
+/// Handles a (re)launch: show the main window and, if an address, file or link was given, start
+/// connecting to it. `file` finds a file named on the command line.
+pub fn launch(app: &adw::Application, launch: crate::Launch, file: impl FnOnce(&std::ffi::OsStr) -> gio::File) {
     let window = app
         .windows()
         .into_iter()
@@ -548,12 +550,99 @@ pub fn launch(app: &adw::Application, launch: crate::Launch) {
         })
         .unwrap_or_else(|| ConnectionCenter::new(app));
     window.present();
-    let Some(address) = launch.address else { return };
-    match porthole_core::parse_address(&address) {
-        Ok((host, port)) => {
-            glib::spawn_future_local(quick_connect(window, host, port, launch.user, launch.program));
+    match launch.open {
+        None => {}
+        Some(Open::Address(address)) => match porthole_core::parse_address(&address) {
+            Ok((host, port)) => {
+                glib::spawn_future_local(quick_connect(window, host, port, launch.user, launch.program));
+            }
+            Err(e) => dialogs::show_error(&window, "Can't Connect", &format!("“{address}”: {e}")),
+        },
+        Some(Open::File(name)) => {
+            let file = file(&name);
+            glib::spawn_future_local(async move {
+                let name = file
+                    .basename()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match read_rdp(&file).await {
+                    Ok(rdp) => open_rdp(window, rdp, &name, launch.user, launch.program).await,
+                    Err(e) => dialogs::show_error(&window, "Can't Open the File", &format!("“{name}”: {e}.")),
+                }
+            });
         }
-        Err(e) => dialogs::show_error(&window, "Can't Connect", &format!("“{address}”: {e}")),
+        Some(Open::Link(link)) => match rdp::parse_link(&link) {
+            Ok(rdp) => {
+                glib::spawn_future_local(async move {
+                    open_rdp(window, rdp, "a link", launch.user, launch.program).await;
+                });
+            }
+            Err(rdp::RdpError::NotRdp) => {
+                dialogs::show_error(&window, "Can't Open the Link", "This isn't a Remote Desktop link.");
+            }
+            Err(e) => dialogs::show_error(&window, "Can't Open the Link", &dialogs::sentence(&e.to_string())),
+        },
+    }
+}
+
+/// Reads a file no further than a real one can be long; it may be anything the user double-clicked.
+async fn read_rdp(file: &gio::File) -> Result<rdp::RdpFile, String> {
+    let unreadable = |e: glib::Error| {
+        tracing::warn!(error = %e, "Couldn't read the .rdp file");
+        "the file couldn't be read".to_owned()
+    };
+    let stream = file.read_future(glib::Priority::DEFAULT).await.map_err(unreadable)?;
+    let (contents, read, _) = stream
+        .read_all_future(vec![0; rdp::MAX_SIZE + 1], glib::Priority::DEFAULT)
+        .await
+        .map_err(|(_, e)| unreadable(e))?;
+    rdp::parse_file(&contents[..read]).map_err(|e| e.to_string())
+}
+
+/// Asks what to do with an opened file or link, which never connects by itself: it can come from
+/// anyone. `user` and `program` were given on the command line and win over the file's.
+async fn open_rdp(
+    window: adw::ApplicationWindow,
+    rdp: rdp::RdpFile,
+    source: &str,
+    user: Option<String>,
+    program: Option<String>,
+) {
+    let (host, port) = match porthole_core::parse_address(&rdp.address) {
+        Ok(address) => address,
+        Err(e) => return dialogs::show_error(&window, "Can't Connect", &format!("“{}”: {e}", rdp.address)),
+    };
+    let rdp = rdp::RdpFile {
+        username: user.or(rdp.username),
+        program: program.or(rdp.program),
+        ..rdp
+    };
+    let Some((choice, rdp)) = dialogs::confirm_rdp(&window, rdp, source).await else {
+        return;
+    };
+    let mut pc = Pc::new(host, port);
+    pc.username = rdp.username;
+    pc.program = rdp.program;
+    pc.clipboard = rdp.clipboard;
+    pc.audio = rdp.audio;
+    pc.microphone = rdp.microphone;
+    pc.camera = rdp.camera;
+    pc.all_monitors = rdp.all_monitors;
+    match choice {
+        RdpChoice::Save => {
+            let saved = crate::config().store.borrow_mut().save_pc(pc);
+            if let Err(e) = saved {
+                dialogs::show_error(&window, "Couldn't Save the PC", &dialogs::sentence(&e.to_string()));
+            }
+            refresh_saved();
+        }
+        RdpChoice::Connect => {
+            let target = Target {
+                pc: None,
+                ..target(&pc)
+            };
+            sign_in(window, target, pc.username.as_deref(), None).await;
+        }
     }
 }
 
@@ -564,32 +653,17 @@ async fn quick_connect(
     user: Option<String>,
     program: Option<String>,
 ) {
-    let mut target = Target {
-        name: Pc::new(host.clone(), port).address(),
-        host,
-        port,
+    let mut pc = Pc::new(host, port);
+    pc.program = program;
+    let target = Target {
         pc: None,
-        nla: true,
-        clipboard: true,
-        audio: true,
-        microphone: false,
-        camera: false,
-        all_monitors: false,
-        best_quality: false,
-        shared_folders: Vec::new(),
-        program,
-        save_password: false,
-        password_saved: false,
+        ..target(&pc)
     };
-    let Some(sign_in) = dialogs::ask_credentials(&window, &target.name, user.as_deref(), None, None).await else {
-        return;
-    };
-    target.save_password = sign_in.remember;
-    open_session(&window, target, sign_in.credentials);
+    sign_in(window, target, user.as_deref(), None).await;
 }
 
-async fn connect_saved(window: adw::ApplicationWindow, pc: Pc) {
-    let mut target = Target {
+fn target(pc: &Pc) -> Target {
+    Target {
         name: pc.display_name(),
         host: pc.host.clone(),
         port: pc.port,
@@ -605,7 +679,21 @@ async fn connect_saved(window: adw::ApplicationWindow, pc: Pc) {
         program: pc.program.clone(),
         save_password: false,
         password_saved: false,
+    }
+}
+
+/// Asks for the password (and the user name), then connects. `remember`: see
+/// [`dialogs::ask_credentials`].
+async fn sign_in(window: adw::ApplicationWindow, mut target: Target, user: Option<&str>, remember: Option<bool>) {
+    let Some(sign_in) = dialogs::ask_credentials(&window, &target.name, user, None, remember).await else {
+        return;
     };
+    target.save_password = sign_in.remember;
+    open_session(&window, target, sign_in.credentials);
+}
+
+async fn connect_saved(window: adw::ApplicationWindow, pc: Pc) {
+    let mut target = target(&pc);
     // A saved password connects straight away.
     if let Some(username) = pc.username.clone() {
         let id = pc.id;
@@ -623,13 +711,7 @@ async fn connect_saved(window: adw::ApplicationWindow, pc: Pc) {
             _ => {}
         }
     }
-    let Some(sign_in) =
-        dialogs::ask_credentials(&window, &target.name, pc.username.as_deref(), None, Some(false)).await
-    else {
-        return;
-    };
-    target.save_password = sign_in.remember;
-    open_session(&window, target, sign_in.credentials);
+    sign_in(window, target, pc.username.as_deref(), Some(false)).await;
 }
 
 fn open_session(window: &adw::ApplicationWindow, target: Target, credentials: Credentials) {

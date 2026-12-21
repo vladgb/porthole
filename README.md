@@ -29,10 +29,11 @@ Connect to Windows PCs and use them as if you were sitting in front of them.
 - **Just one program (RemoteApp):** instead of the whole desktop, show only a program's
   windows, each as a window of its own (set "Only This Program" in the PC's settings, or pass
   `--app`). Windows PCs need to allow it; see below.
+- **`.rdp` files and `rdp://` links:** open them from the file manager, the browser or a terminal.
+  Porthole shows what they ask for and connects only when you say so.
 - Automatic reconnection after a dropped network connection.
 
-Planned: printers, smart cards, opening `.rdp` files and `rdp://` links, and packages
-(Flatpak first). RD Gateway may follow later.
+Planned: printers, smart cards, and packages (Flatpak first). RD Gateway may follow later.
 
 ## Building
 
@@ -68,6 +69,7 @@ Type a PC name or IP address and press Connect, or add the PC to keep it. From a
 
 ```sh
 porthole pc.example.com -u 'CONTOSO\alice'
+porthole work.rdp
 ```
 
 To show only one program, add `--app notepad.exe` (a program on the PC's `PATH`, a full path,

@@ -3,6 +3,7 @@ mod dialogs;
 mod session_window;
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -102,19 +103,15 @@ fn main() -> glib::ExitCode {
         gtk4::Window::set_default_icon_name(APP_ID);
     });
     app.connect_command_line(|app, command_line| {
-        let args: Vec<String> = command_line
-            .arguments()
-            .iter()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let args: Vec<OsString> = command_line.arguments().into_iter().skip(1).collect();
         match parse_args(&args) {
             Ok(launch) => {
-                connection_center::launch(app, launch);
+                // Relative to where the command was typed, which can be another process.
+                connection_center::launch(app, launch, |file| command_line.create_file_for_arg(file));
                 glib::ExitCode::SUCCESS
             }
             Err(message) => {
-                eprint!("{message}\nUsage: porthole [HOST[:PORT]] [-u|--user USER] [--app PROGRAM]\n");
+                eprint!("{message}\nUsage: porthole [HOST[:PORT] | FILE.rdp | rdp://LINK] [-u|--user USER] [--app PROGRAM]\n");
                 glib::ExitCode::FAILURE
             }
         }
@@ -125,21 +122,45 @@ fn main() -> glib::ExitCode {
 /// What to do when the app is started (or started again while running).
 #[derive(Debug, Default, PartialEq)]
 pub struct Launch {
-    pub address: Option<String>,
+    pub open: Option<Open>,
     pub user: Option<String>,
     /// Show only this program's windows (RemoteApp).
     pub program: Option<String>,
 }
 
-fn parse_args(args: &[String]) -> Result<Launch, String> {
+#[derive(Debug, PartialEq)]
+pub enum Open {
+    Address(String),
+    /// A path or `file:` URI of an `.rdp` file.
+    File(OsString),
+    /// An `rdp:` link.
+    Link(String),
+}
+
+impl Open {
+    fn new(arg: &OsString) -> Self {
+        let text = arg.to_string_lossy();
+        let lower = text.to_ascii_lowercase();
+        if lower.starts_with("rdp:") {
+            Self::Link(text.into_owned())
+        } else if lower.starts_with("file:") || lower.ends_with(".rdp") || lower.contains('/') {
+            Self::File(arg.clone())
+        } else {
+            Self::Address(text.into_owned())
+        }
+    }
+}
+
+fn parse_args(args: &[OsString]) -> Result<Launch, String> {
     let mut launch = Launch::default();
     let mut args = args.iter();
+    let text = |arg: &OsString| arg.to_string_lossy().into_owned();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-u" | "--user" => launch.user = Some(args.next().ok_or("--user needs a value")?.clone()),
-            "--app" => launch.program = Some(args.next().ok_or("--app needs a program")?.clone()),
+        match text(arg).as_str() {
+            "-u" | "--user" => launch.user = Some(args.next().map(text).ok_or("--user needs a value")?),
+            "--app" => launch.program = Some(args.next().map(text).ok_or("--app needs a program")?),
             other if other.starts_with('-') => return Err(format!("Unknown option {other}")),
-            address if launch.address.is_none() => launch.address = Some(address.to_owned()),
+            _ if launch.open.is_none() => launch.open = Some(Open::new(arg)),
             extra => return Err(format!("Unexpected argument {extra}")),
         }
     }
@@ -150,8 +171,22 @@ fn parse_args(args: &[String]) -> Result<Launch, String> {
 mod tests {
     use super::*;
 
-    fn args(a: &[&str]) -> Vec<String> {
-        a.iter().map(|s| s.to_string()).collect()
+    fn args(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn tells_addresses_files_and_links_apart() {
+        let open = |arg: &str| Open::new(&arg.into());
+        for address in ["pc", "pc:3390", "[fe80::1]:3390", "10.0.0.1"] {
+            assert_eq!(open(address), Open::Address(address.into()));
+        }
+        for file in ["work.rdp", "Work.RDP", "/tmp/a", "./a", "file:///tmp/My%20PC.rdp"] {
+            assert_eq!(open(file), Open::File(file.into()));
+        }
+        for link in ["rdp://pc", "RDP://pc", "rdp:pc", "rdp://full%20address=s:a.rdp"] {
+            assert_eq!(open(link), Open::Link(link.into()));
+        }
     }
 
     #[test]
@@ -160,7 +195,7 @@ mod tests {
         assert_eq!(
             parse_args(&args(&["pc:3390", "-u", r"D\a"])),
             Ok(Launch {
-                address: Some("pc:3390".into()),
+                open: Some(Open::Address("pc:3390".into())),
                 user: Some(r"D\a".into()),
                 program: None,
             })

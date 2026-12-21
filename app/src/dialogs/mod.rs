@@ -6,6 +6,7 @@ use gtk4::glib;
 use libadwaita as adw;
 use porthole_core::{CertificateInfo, CertificateProblem, Credentials};
 use porthole_store::Pc;
+use porthole_store::rdp::{Ignored, RdpFile};
 
 /// What the sign-in dialog returns.
 pub struct SignIn {
@@ -79,6 +80,104 @@ pub async fn ask_credentials(
         credentials: Credentials::parse(user_row.text().trim(), password_row.text().as_str()),
         remember: remember_row.is_some_and(|row| row.is_active()),
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RdpChoice {
+    Save,
+    Connect,
+}
+
+/// Shows what an opened `.rdp` file or link (`source`) wants and asks what to do. Returns it with
+/// only what the user left on. The microphone and cameras start off: whoever made the file wants
+/// them, which doesn't mean the user does.
+pub async fn confirm_rdp(
+    parent: &impl IsA<gtk::Widget>,
+    mut rdp: RdpFile,
+    source: &str,
+) -> Option<(RdpChoice, RdpFile)> {
+    let list = || {
+        gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .build()
+    };
+    let about = list();
+    let property = |title: &str, value: &str| {
+        let row = adw::ActionRow::builder().css_classes(["property"]).build();
+        // Before the text, which comes from the file and must not be read as markup.
+        row.set_use_markup(false);
+        row.set_title(title);
+        row.set_subtitle(value);
+        about.append(&row);
+    };
+    property("PC", &rdp.address);
+    if let Some(username) = &rdp.username {
+        property("User name", username);
+    }
+    if let Some(program) = &rdp.program {
+        property("Program", program);
+    }
+    property("Opened from", source);
+
+    let access = list();
+    let switch = |wanted: bool, title: &str, active: bool| {
+        wanted.then(|| {
+            let row = adw::SwitchRow::builder().title(title).active(active).build();
+            access.append(&row);
+            row
+        })
+    };
+    let clipboard = switch(rdp.clipboard, "Share Clipboard", true);
+    let audio = switch(rdp.audio, "Play Sound", true);
+    let microphone = switch(rdp.microphone, "Use Microphone", false);
+    let camera = switch(rdp.camera, "Use Camera", false);
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(12)
+        .width_request(360)
+        .build();
+    content.append(&about);
+    if access.first_child().is_some() {
+        content.append(&access);
+    }
+    for ignored in &rdp.ignored {
+        let text = match ignored {
+            Ignored::SharedFolders => {
+                "It also asks for your folders. They aren't shared; to share some, save the PC and choose them there."
+            }
+            Ignored::ProgramArguments => "It also gives the program arguments, which Porthole doesn't support yet.",
+        };
+        let label = gtk::Label::builder()
+            .label(text)
+            .wrap(true)
+            .xalign(0.0)
+            .css_classes(["caption", "dim-label"])
+            .build();
+        content.append(&label);
+    }
+
+    let dialog = adw::AlertDialog::builder()
+        .heading("Connect to This PC?")
+        .body("Only continue if you trust whoever sent you this. The PC gets the password you enter next.")
+        .extra_child(&content)
+        .default_response("cancel")
+        .close_response("cancel")
+        .build();
+    dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save PC"), ("connect", "Connect")]);
+    dialog.set_response_appearance("connect", adw::ResponseAppearance::Suggested);
+    let choice = match dialog.choose_future(Some(parent)).await.as_str() {
+        "save" => RdpChoice::Save,
+        "connect" => RdpChoice::Connect,
+        _ => return None,
+    };
+    let is_on = |row: Option<adw::SwitchRow>| row.is_some_and(|row| row.is_active());
+    rdp.clipboard = is_on(clipboard);
+    rdp.audio = is_on(audio);
+    rdp.microphone = is_on(microphone);
+    rdp.camera = is_on(camera);
+    Some((choice, rdp))
 }
 
 /// What the user decided about a certificate that couldn't be verified.

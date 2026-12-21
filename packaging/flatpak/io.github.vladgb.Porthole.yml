@@ -55,6 +55,8 @@ modules:
       - install -Dm755 target/release/porthole -t /app/bin
       - install -Dm644 app/data/io.github.vladgb.Porthole.desktop -t /app/share/applications
       - install -Dm644 app/data/io.github.vladgb.Porthole.metainfo.xml -t /app/share/metainfo
+      - install -Dm644 app/data/io.github.vladgb.Porthole.mime.xml
+        /app/share/mime/packages/io.github.vladgb.Porthole.xml
       - install -Dm644 app/data/icons/hicolor/scalable/apps/io.github.vladgb.Porthole.svg
         -t /app/share/icons/hicolor/scalable/apps
       - install -Dm644 app/data/icons/hicolor/symbolic/apps/io.github.vladgb.Porthole-symbolic.svg
