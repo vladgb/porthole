@@ -14,6 +14,7 @@ use tracing::warn;
 pub use uuid::Uuid;
 
 pub mod keyring;
+pub mod rdp;
 
 const PCS_FILE: &str = "pcs.toml";
 const CERTIFICATES_FILE: &str = "trusted-certificates.toml";
