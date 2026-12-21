@@ -1,6 +1,7 @@
 mod connection_center;
 mod dialogs;
 mod session_window;
+mod theme;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -100,6 +101,7 @@ fn main() -> glib::ExitCode {
             }
         }
         gtk4::Window::set_default_icon_name(APP_ID);
+        theme::follow();
     });
     app.connect_command_line(|app, command_line| {
         let args: Vec<String> = command_line
