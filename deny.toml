@@ -26,7 +26,7 @@ ignore = [
     { id = "RUSTSEC-2026-0119", reason = "only our own one-name queries are encoded; fix needs sspi to move to hickory 0.26" },
 
     # hickory-proto 0.25: the fixes for the advisories below are only in hickory 0.26.2, and
-    # every sspi release up to 0.23.1 still requires hickory 0.25.
+    # every sspi release up to 0.24.0 still requires hickory 0.25.
 
     # Panics when parsing SVCB/HTTPS records or long tokens from zone file *text*. Nothing in
     # the tree parses zone files; DNS answers are decoded from the wire format.
@@ -49,4 +49,19 @@ ignore = [
     { id = "RUSTSEC-2026-0530", reason = "DNSSEC validation is not enabled" },
     { id = "RUSTSEC-2026-0531", reason = "DNSSEC validation is not enabled" },
     { id = "RUSTSEC-2026-0532", reason = "DNSSEC validation is not enabled" },
+
+    # hickory-proto: three more DNSSEC validation flaws (forged or replayed NSEC/NSEC3 records,
+    # and records of another DNS class, accepted as secure). Only reachable with the `dnssec-*`
+    # features, which nothing in the tree turns on; sspi also sets `validate = false`. Fixed
+    # only in hickory 0.26.2, and every sspi release up to 0.24.0 still requires 0.25.
+    { id = "RUSTSEC-2026-0549", reason = "DNSSEC validation is not enabled" },
+    { id = "RUSTSEC-2026-0550", reason = "DNSSEC validation is not enabled" },
+    { id = "RUSTSEC-2026-0551", reason = "DNSSEC validation is not enabled" },
+
+    # curve25519-dalek: wrong scalar multiplication results in the AVX-512 backend. In
+    # 5.0.0-rc.1 that backend needs nightly Rust and `--cfg
+    # curve25519_dalek_backend="unstable_avx512"`; we build on stable without it. We also only
+    # get the crate through x25519-dalek (via picky and sspi), whose x-only multiplication is
+    # unaffected. Fixed in 5.1.0.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is not enabled; x25519-dalek is unaffected" },
 ]
