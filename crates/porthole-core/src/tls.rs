@@ -49,7 +49,8 @@ pub(crate) async fn upgrade(tcp: TcpStream, host: &str) -> Result<Upgraded, TlsE
         provider: provider(),
         outcome: Mutex::new(None),
     });
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();

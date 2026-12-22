@@ -8,8 +8,8 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
     groups:
-      # IronRDP's crates are released together and two of them are patched from vendor/
-      # (see vendor/README.md), so they're updated together and by hand-checked PR.
+      # IronRDP's crates only work with each other's matching versions, and one of them is
+      # patched from vendor/ (see vendor/README.md), so they're updated together, by hand-checked PR.
       ironrdp:
         patterns:
           - ironrdp*

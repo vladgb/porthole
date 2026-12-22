@@ -12,11 +12,11 @@ use ironrdp::displaycontrol::pdu::{DisplayControlMonitorLayout, DisplayControlPd
 use ironrdp::dvc::DrdynvcClient;
 use ironrdp::graphics::image_processing::PixelFormat;
 use ironrdp::input::{Database, Operation};
-use ironrdp::pdu::gcc::KeyboardType;
+use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp::pdu::geometry::InclusiveRectangle;
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp::pdu::nego::FailureCode;
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp::rdpdr::Rdpdr;
 use ironrdp::rdpsnd::client::{NoopRdpsndBackend, Rdpsnd};
@@ -25,7 +25,6 @@ use ironrdp::session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason, SessionError, SessionErrorExt as _,
 };
 use ironrdp::svc::{ChannelFlags, SvcProcessorMessages};
-use ironrdp_egfx::client::GraphicsPipelineClient;
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
@@ -39,7 +38,7 @@ use crate::config::{MonitorRect, Security, SessionConfig};
 use crate::drive::DriveBackend;
 use crate::event::{AuthFailure, CertificatePrompt, DisconnectReason, PointerEvent, SessionEvent};
 use crate::framebuffer::{Framebuffer, Rect};
-use crate::gfx::{GfxOutput, WindowImage, WindowImages};
+use crate::gfx::{GfxOutput, GraphicsChannel, WindowImage, WindowImages};
 use crate::rail::{self, RailChannel, WindowCommand};
 use crate::rail_orders::WindowOrders;
 use crate::tls;
@@ -303,8 +302,7 @@ async fn establish(
     // RemoteApp session uses it even without H.264 (with Windows' lossless codecs then).
     let gfx = h264.is_some() || config.remote_app.is_some();
     let mut connector_config = connector_config(config);
-    connector_config.enable_gfx = gfx;
-    connector_config.enable_rail = config.remote_app.is_some();
+    connector_config.support_dyn_vc_gfx_protocol = gfx;
     let mut connector = ClientConnector::new(connector_config, client_addr);
     if let Some(app) = &config.remote_app {
         connector.attach_static_channel(RailChannel::new(
@@ -349,7 +347,7 @@ async fn establish(
     // decode reliably yet, so a desktop session stays on legacy bitmap updates.
     if gfx {
         let output = GfxOutput::new(framebuffer.clone(), windows.clone(), events.clone(), h264.is_some());
-        drdynvc = drdynvc.with_dynamic_channel(GraphicsPipelineClient::new(Box::new(output), h264));
+        drdynvc = drdynvc.with_dynamic_channel(GraphicsChannel::new(output, h264));
     }
     let microphone = config.microphone.clone().map(|microphone| {
         let (input, packets) = audin::AudioInput::new(microphone);
@@ -424,30 +422,68 @@ async fn establish(
     let kerberos_config = if kerberos::wanted(config) {
         info!("Signing in with Kerberos where possible");
         Some(
-            connector::credssp::KerberosConfig::new(None, config.client_name.clone())
+            connector::credssp::KerberosConfig::new_with_kdc_url(None, config.client_name.clone())
                 .map_err(|e| DisconnectReason::Internal(error_chain(&e)))?,
         )
     } else {
         None
     };
-    let mut framed = TokioFramed::new_with_leftover(upgraded.stream, leftover);
-    let result = within(
+    let framed = TokioFramed::new_with_leftover(upgraded.stream, leftover);
+    let (result, framed) = within(
         limit,
         "signing in",
-        ironrdp_tokio::connect_finalize(
+        sign_in(
             marker,
             connector,
-            &mut framed,
-            &mut kerberos::KdcClient,
+            framed,
             config.host.clone().into(),
             upgraded.server_public_key,
             kerberos_config,
         ),
     )
-    .await?
+    .await??
     .map_err(|e| classify_connector_error(e, nla))?;
 
     Ok((result, framed, channels))
+}
+
+/// The rest of the connection sequence, CredSSP included.
+///
+/// It runs on a thread of its own: IronRDP's future isn't `Send` (the compiler can't tell, as it
+/// contains async closures), so it can't be part of a spawned task. Dropping this future stops it.
+async fn sign_in(
+    marker: ironrdp_tokio::Upgraded,
+    connector: ClientConnector,
+    mut framed: Framed,
+    server_name: connector::ServerName,
+    server_public_key: Vec<u8>,
+    kerberos_config: Option<connector::credssp::KerberosConfig>,
+) -> Result<connector::ConnectorResult<(ConnectionResult, Framed)>, DisconnectReason> {
+    let runtime = tokio::runtime::Handle::current();
+    let (_alive, abandoned) = oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            let mut kdc = kerberos::KdcClient;
+            let outcome = tokio::select! {
+                outcome = ironrdp_tokio::connect_finalize(
+                    marker,
+                    connector,
+                    &mut framed,
+                    &mut kdc,
+                    server_name,
+                    server_public_key,
+                    kerberos_config,
+                ) => outcome,
+                _ = abandoned => return Err(DisconnectReason::UserRequested),
+            };
+            // A server that redirects to another PC (a farm or broker) is reported as an error.
+            Ok(outcome
+                .and_then(connector::ConnectionOutcome::into_connected)
+                .map(|result| (result, framed)))
+        })
+    })
+    .await
+    .map_err(|e| DisconnectReason::Internal(format!("sign-in: {e}")))?
 }
 
 async fn within<T>(limit: Duration, phase: &'static str, f: impl Future<Output = T>) -> Result<T, DisconnectReason> {
@@ -497,7 +533,7 @@ fn connector_config(config: &SessionConfig) -> connector::Config {
         // With NLA, CredSSP runs over TLS (PROTOCOL_HYBRID); without it, request PROTOCOL_SSL.
         enable_tls: !nla,
         enable_credssp: nla,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: config.keyboard_layout,
         keyboard_functional_keys_count: 12,
@@ -518,12 +554,39 @@ fn connector_config(config: &SessionConfig) -> connector::Config {
         request_data: None,
         // Sign in with the supplied credentials instead of showing the server's sign-in screen.
         autologon: true,
-        enable_audio_playback: config.audio.is_some(),
-        enable_gfx: false,
+        #[expect(
+            deprecated,
+            reason = "replaced by `audio_playback_mode`, but still has to be filled in"
+        )]
+        enable_audio_playback: false,
+        audio_playback_mode: Some(if config.audio.is_some() {
+            connector::AudioPlaybackMode::Client
+        } else {
+            connector::AudioPlaybackMode::Disabled
+        }),
         enable_audio_capture: config.microphone.is_some(),
-        enable_rail: false,
+        redirect_multiple_audio_devices: false,
+        // Only once the Graphics Pipeline channel is attached (see `establish`).
+        support_dyn_vc_gfx_protocol: false,
+        remote_application_mode: config.remote_app.is_some(),
+        rail_support_level: if config.remote_app.is_some() {
+            RailSupportLevel::SUPPORTED | RailSupportLevel::HANDSHAKE_EX_SUPPORTED
+        } else {
+            RailSupportLevel::empty()
+        },
         compression_type: None,
         multitransport_flags: None,
+        enable_standard_rdp_security: false,
+        connection_type: ConnectionType::Lan,
+        rdp_version: RdpVersion::V5_PLUS,
+        relative_mouse_input: false,
+        // The other monitors are added once connected (see `DisplayControl`).
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        dynamic_time_zone: None,
         performance_flags: PerformanceFlags::default() | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
         desktop_scale_factor: config.desktop_scale_factor,
         hardware_id: None,
@@ -680,13 +743,6 @@ fn strip_locations(text: &str) -> String {
     out
 }
 
-/// Server notices IronRDP fails to decode but the session doesn't need: a Logon Errors Info
-/// whose type is an NTSTATUS or a plain failure code (Windows sends one when another session
-/// has to be disconnected first), which IronRDP only accepts as a `LOGON_MSG_*` value.
-fn is_harmless(e: &SessionError) -> bool {
-    error_chain(e).contains("LogonErrorsInfo")
-}
-
 fn lost(e: io::Error) -> DisconnectReason {
     DisconnectReason::ConnectionLost(describe_io(&e))
 }
@@ -750,12 +806,8 @@ async fn active_session(
                             let _ = events.send(SessionEvent::RemoteApp(event)).await;
                         }
                     }
-                    match stage.process(&mut image, action, &payload) {
+                    match stage.process(&mut image, action, &payload, reader.last_read_at()) {
                         Ok(outputs) => outputs,
-                        Err(e) if is_harmless(&e) => {
-                            debug!(error = %error_chain(&e), "Ignoring a notice IronRDP can't read");
-                            Vec::new()
-                        }
                         Err(e) => return Err(protocol_error(e)),
                     }
                 }
@@ -910,6 +962,9 @@ async fn active_session(
                     debug!(request_id = pdu.request_id, "Multitransport (UDP) request ignored");
                 }
                 ActiveStageOutput::AutoDetect(request) => trace!(?request, "Auto-detect request"),
+                ActiveStageOutput::LogonErrors(notice) => debug!(?notice, "Logon notice"),
+                // Nothing the UI uses. RemoteApp windows come from `WindowOrders` and `GfxOutput`.
+                _ => {}
             }
         }
         publish(framebuffer, events, &image, &mut dirty);
@@ -1096,7 +1151,7 @@ fn encode_layout(
         Ok(layout) => layout,
         Err(e) => return Some(Err(SessionError::encode(e))),
     };
-    let channel_id = stage.get_dvc::<DisplayControlClient>()?.channel_id()?;
+    let channel_id = stage.get_dvc::<DisplayControlClient>()?.channel_id();
     let pdu: DisplayControlPdu = layout.into();
     let messages = match ironrdp::dvc::encode_dvc_messages(channel_id, vec![Box::new(pdu)], ChannelFlags::empty()) {
         Ok(messages) => messages,
@@ -1187,22 +1242,21 @@ where
             share_id,
             enable_server_pointer,
             pointer_software_rendering,
+            static_channel_chunk_size,
+            ..
         } = activation.connection_activation_state()
         {
             debug!(?desktop_size, "Reactivated");
-            stage.set_fastpath_processor(
-                ironrdp::session::fast_path::ProcessorBuilder {
-                    io_channel_id: activation.io_channel_id(),
-                    user_channel_id: activation.user_channel_id(),
-                    share_id,
-                    enable_server_pointer,
-                    pointer_software_rendering,
-                    bulk_decompressor: None,
-                }
-                .build(),
-            );
-            stage.set_share_id(share_id);
-            stage.set_enable_server_pointer(enable_server_pointer);
+            if !stage.reactivate(
+                activation.io_channel_id(),
+                activation.user_channel_id(),
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+                static_channel_chunk_size,
+            ) {
+                return Err(DisconnectReason::Protocol("invalid channel chunk size".to_owned()));
+            }
             return Ok((desktop_size.width, desktop_size.height));
         }
     }

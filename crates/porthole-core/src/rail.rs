@@ -5,7 +5,7 @@
 //! Orders updates, which IronRDP skips, so `rail_orders` reads them off the wire.
 
 use ironrdp::pdu::PduResult;
-use ironrdp::pdu::gcc::ChannelName;
+use ironrdp::pdu::gcc::{ChannelName, ChannelOptions};
 use ironrdp::svc::{ChannelFlags, SvcClientProcessor, SvcMessage, SvcProcessor};
 use tracing::{debug, info, warn};
 
@@ -337,6 +337,15 @@ impl RailChannel {
 impl SvcProcessor for RailChannel {
     fn channel_name(&self) -> ChannelName {
         ChannelName::from_static(b"rail\0\0\0\0")
+    }
+
+    /// Windows opens the channel without these (the set mstsc and FreeRDP use), but then silently
+    /// ignores the request to start the program.
+    fn channel_options(&self) -> ChannelOptions {
+        ChannelOptions::INITIALIZED
+            | ChannelOptions::ENCRYPT_RDP
+            | ChannelOptions::COMPRESS_RDP
+            | ChannelOptions::SHOW_PROTOCOL
     }
 
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {

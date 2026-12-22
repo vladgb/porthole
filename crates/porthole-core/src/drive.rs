@@ -19,14 +19,15 @@ use ironrdp::rdpdr::pdu::efs::{
     Boolean, Characteristics, ClientDriveQueryDirectoryResponse, ClientDriveQueryInformationResponse,
     ClientDriveQueryVolumeInformationResponse, ClientDriveSetInformationResponse, CreateDisposition, CreateOptions,
     DesiredAccess, DeviceCloseResponse, DeviceControlRequest, DeviceControlResponse, DeviceCreateRequest,
-    DeviceCreateResponse, DeviceIoRequest, DeviceIoResponse, DeviceReadResponse, DeviceWriteResponse,
-    FileAttributeTagInformation, FileAttributes, FileBasicInformation, FileBothDirectoryInformation,
-    FileDirectoryInformation, FileFsAttributeInformation, FileFsDeviceInformation, FileFsFullSizeInformation,
-    FileFsSizeInformation, FileFsVolumeInformation, FileFullDirectoryInformation, FileInformationClass,
-    FileInformationClassLevel, FileNamesInformation, FileStandardInformation, FileSystemAttributes,
-    FileSystemInformationClass, FileSystemInformationClassLevel, Information, NtStatus, ServerDeviceAnnounceResponse,
-    ServerDriveIoRequest, ServerDriveQueryDirectoryRequest, ServerDriveQueryInformationRequest,
-    ServerDriveQueryVolumeInformationRequest, ServerDriveSetInformationRequest,
+    DeviceCreateResponse, DeviceFlushBuffersResponse, DeviceIoRequest, DeviceIoResponse, DeviceReadResponse,
+    DeviceWriteResponse, FileAttributeTagInformation, FileAttributes, FileBasicInformation,
+    FileBothDirectoryInformation, FileDirectoryInformation, FileFsAttributeInformation, FileFsDeviceInformation,
+    FileFsFullSizeInformation, FileFsSizeInformation, FileFsVolumeInformation, FileFullDirectoryInformation,
+    FileInformationClass, FileInformationClassLevel, FileNamesInformation, FileStandardInformation,
+    FileSystemAttributes, FileSystemInformationClass, FileSystemInformationClassLevel, Information, NtStatus,
+    ServerDeviceAnnounceResponse, ServerDriveIoRequest, ServerDriveQueryDirectoryRequest,
+    ServerDriveQueryInformationRequest, ServerDriveQuerySecurityRequest, ServerDriveQueryVolumeInformationRequest,
+    ServerDriveSetInformationRequest, ServerDriveSetSecurityRequest,
 };
 use ironrdp::rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp::svc::SvcMessage;
@@ -215,6 +216,18 @@ impl DriveBackend {
         })
     }
 
+    /// A program on the PC wants what it wrote to be on disk.
+    fn flush(&mut self, io: DeviceIoRequest) -> RdpdrPdu {
+        let status = match self.opens.get(&io.file_id).map(|open| &open.file) {
+            None => NtStatus::UNSUCCESSFUL,
+            Some(None) => NtStatus::SUCCESS, // a directory
+            Some(Some(file)) => file.sync_data().map_or_else(|e| status(&e), |()| NtStatus::SUCCESS),
+        };
+        RdpdrPdu::DeviceFlushBuffersResponse(DeviceFlushBuffersResponse {
+            device_io_response: DeviceIoResponse::new(io, status),
+        })
+    }
+
     fn query_information(&mut self, req: ServerDriveQueryInformationRequest) -> RdpdrPdu {
         let io = req.device_io_request;
         let info = self
@@ -338,7 +351,7 @@ impl DriveBackend {
                     volume_creation_time: 0,
                     volume_serial_number: serial(name),
                     supports_objects: Boolean::False,
-                    volume_label: name.clone(),
+                    volume_label: name.clone().into(),
                 })
             }
             FileSystemInformationClassLevel::FILE_FS_SIZE_INFORMATION => {
@@ -364,7 +377,7 @@ impl DriveBackend {
                         | FileSystemAttributes::FILE_CASE_PRESERVED_NAMES
                         | FileSystemAttributes::FILE_UNICODE_ON_DISK,
                     max_component_name_len: 255,
-                    file_system_name: "NTFS".to_owned(),
+                    file_system_name: "NTFS".to_owned().into(),
                 })
             }
             FileSystemInformationClassLevel::FILE_FS_DEVICE_INFORMATION => {
@@ -456,8 +469,12 @@ impl RdpdrBackend for DriveBackend {
         Ok(())
     }
 
-    fn handle_scard_call(&mut self, _req: DeviceControlRequest<ScardIoCtlCode>, _call: ScardCall) -> PduResult<()> {
-        Ok(())
+    fn handle_scard_call(
+        &mut self,
+        _req: DeviceControlRequest<ScardIoCtlCode>,
+        _call: ScardCall,
+    ) -> PduResult<Vec<SvcMessage>> {
+        Ok(Vec::new())
     }
 
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
@@ -477,6 +494,18 @@ impl RdpdrBackend for DriveBackend {
             ServerDriveIoRequest::DeviceControlRequest(req) => {
                 RdpdrPdu::DeviceControlResponse(DeviceControlResponse::new(req, NtStatus::SUCCESS, None))
             }
+            ServerDriveIoRequest::DeviceFlushBuffersRequest(req) => self.flush(req.device_io_request),
+            // Not advertised (`supports_drive_security`), so not expected.
+            ServerDriveIoRequest::ServerDriveQuerySecurityRequest(ServerDriveQuerySecurityRequest {
+                device_io_request,
+                ..
+            })
+            | ServerDriveIoRequest::ServerDriveSetSecurityRequest(ServerDriveSetSecurityRequest {
+                device_io_request,
+                ..
+            }) => RdpdrPdu::DeviceCloseResponse(DeviceCloseResponse {
+                device_io_response: DeviceIoResponse::new(device_io_request, NtStatus::NOT_SUPPORTED),
+            }),
             // Byte-range locks are granted: the share is only used from this session.
             ServerDriveIoRequest::ServerDriveLockControlRequest(req) => {
                 RdpdrPdu::DeviceCloseResponse(DeviceCloseResponse {

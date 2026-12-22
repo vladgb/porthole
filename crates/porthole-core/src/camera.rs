@@ -291,7 +291,7 @@ impl DvcChannelListener for DeviceListener {
         &self.channel
     }
 
-    fn create(&mut self, _channel_id: u32) -> Option<Box<dyn DvcProcessor>> {
+    fn create(&mut self, _channel_id: u32) -> Option<Box<dyn DvcClientProcessor>> {
         Some(Box::new(DeviceConnection {
             channel: self.channel.clone(),
             device: Arc::clone(&self.device),

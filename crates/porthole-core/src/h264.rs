@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder};
+use ironrdp_egfx::decode::{DecodedFrame, DecoderError, DecoderResult, H264Decoder, Yuv420Frame};
 use openh264::OpenH264API;
 use openh264::decoder::{Decoder, DecoderConfig};
 use openh264::formats::YUVSource as _;
@@ -96,6 +96,18 @@ struct OpenH264 {
 
 impl H264Decoder for OpenH264 {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
+        // IronRDP's conversion is BT.709 full range, as RDP's H.264 is encoded. OpenH264's own
+        // assumes BT.601 limited range, which crushes dark greys to black and oversaturates.
+        Ok(self.decode_yuv420(data)?.to_rgba())
+    }
+
+    fn decode_yuv420(&mut self, data: &[u8]) -> DecoderResult<Yuv420Frame> {
+        let mut picture = Yuv420Frame::default();
+        self.decode_yuv420_into(data, &mut picture)?;
+        Ok(picture)
+    }
+
+    fn decode_yuv420_into(&mut self, data: &[u8], out: &mut Yuv420Frame) -> DecoderResult<()> {
         // Windows sends Annex B (start codes); length-prefixed AVC is converted.
         let annex_b = if data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1]) {
             data
@@ -109,55 +121,16 @@ impl H264Decoder for OpenH264 {
             .map_err(|e| DecoderError::new("OpenH264 decode failed", e))?
             .ok_or_else(|| DecoderError::msg("OpenH264 returned no picture"))?;
         let (width, height) = yuv.dimensions();
-        let mut rgba = vec![0; width * height * 4];
+        let (Ok(width), Ok(height)) = (u16::try_from(width), u16::try_from(height)) else {
+            return Err(DecoderError::msg("H.264 picture too large"));
+        };
         let (y_stride, uv_stride, _) = yuv.strides();
-        yuv709_full_to_rgba(
-            Planes {
-                y: yuv.y(),
-                u: yuv.u(),
-                v: yuv.v(),
-                y_stride,
-                uv_stride,
-            },
-            width,
-            height,
-            &mut rgba,
-        );
-        Ok(DecodedFrame::new(rgba, width as u32, height as u32))
+        out.refill(width, height, yuv.y(), y_stride, yuv.u(), yuv.v(), uv_stride)
     }
-}
 
-struct Planes<'a> {
-    y: &'a [u8],
-    u: &'a [u8],
-    v: &'a [u8],
-    y_stride: usize,
-    uv_stride: usize,
-}
-
-/// BT.709 full-range YUV 4:2:0 → RGBA, as RDP's H.264 is encoded (MS-RDPEGFX). OpenH264's own
-/// conversion assumes BT.601 limited range, which crushes dark greys to black and oversaturates.
-fn yuv709_full_to_rgba(planes: Planes<'_>, width: usize, height: usize, rgba: &mut [u8]) {
-    // Coefficients in 16.16 fixed point.
-    const RV: i32 = 103_206; // 1.5748
-    const GU: i32 = 12_276; // 0.1873
-    const GV: i32 = 30_679; // 0.4681
-    const BU: i32 = 121_609; // 1.8556
-    const HALF: i32 = 1 << 15;
-    let clamp = |v: i32| (v >> 16).clamp(0, 255) as u8;
-    for (row, out) in rgba.chunks_exact_mut(width * 4).take(height).enumerate() {
-        let y_row = &planes.y[row * planes.y_stride..][..width];
-        let u_row = &planes.u[(row / 2) * planes.uv_stride..];
-        let v_row = &planes.v[(row / 2) * planes.uv_stride..];
-        for (x, (pixel, &luma)) in out.as_chunks_mut::<4>().0.iter_mut().zip(y_row).enumerate() {
-            let y = (i32::from(luma) << 16) + HALF;
-            let u = i32::from(u_row[x / 2]) - 128;
-            let v = i32::from(v_row[x / 2]) - 128;
-            pixel[0] = clamp(y + RV * v);
-            pixel[1] = clamp(y - GU * u - GV * v);
-            pixel[2] = clamp(y + BU * u);
-            pixel[3] = 0xFF;
-        }
+    /// AVC444 needs the planes: it carries full chroma as two such pictures.
+    fn supports_yuv420(&self) -> bool {
+        true
     }
 }
 
@@ -172,6 +145,24 @@ fn to_annex_b(data: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(nal);
         rest = &tail[len..];
     }
+}
+
+/// A single-colour picture as an H.264 stream, or `None` without OpenH264.
+#[cfg(test)]
+pub(crate) fn encode_solid(width: usize, height: usize, (y, u, v): (u8, u8, u8)) -> Option<Vec<u8>> {
+    use openh264::encoder::{Encoder, EncoderConfig};
+    use openh264::formats::YUVBuffer;
+
+    let api = SEARCH_DIRS
+        .iter()
+        .flat_map(|dir| NAMES.iter().map(move |name| Path::new(dir).join(name)))
+        .find_map(|path| load(&path).ok())?;
+    let mut planes = vec![y; width * height];
+    planes.resize(planes.len() + width * height / 4, u);
+    planes.resize(planes.len() + width * height / 4, v);
+    let mut encoder = Encoder::with_api_config(api, EncoderConfig::new()).unwrap();
+    let stream = encoder.encode(&YUVBuffer::from_vec(planes, width, height)).unwrap();
+    Some(stream.to_vec())
 }
 
 #[cfg(test)]
@@ -189,15 +180,9 @@ mod tests {
         };
         for (r, g, b) in [(12, 12, 12), (142, 179, 206), (0, 0, 0), (255, 255, 255), (200, 30, 40)] {
             let (y, u, v) = rgb_to_yuv(f64::from(r), f64::from(g), f64::from(b));
-            let mut rgba = [0; 8];
-            let planes = Planes {
-                y: &[y, y],
-                u: &[u],
-                v: &[v],
-                y_stride: 2,
-                uv_stride: 1,
-            };
-            yuv709_full_to_rgba(planes, 2, 1, &mut rgba);
+            let picture = Yuv420Frame::new(2, 1, vec![y, y], 2, vec![u], vec![v], 1).unwrap();
+            let frame = picture.to_rgba();
+            let rgba = frame.data();
             for (got, want) in rgba[..3].iter().zip([r, g, b]) {
                 assert!(got.abs_diff(want) <= 2, "{:?} for {:?}", &rgba[..3], (r, g, b));
             }

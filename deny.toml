@@ -22,7 +22,7 @@ ignore = [
 
     # hickory-proto: quadratic time when *encoding* a message with many names. Porthole only
     # encodes its own one-name SRV queries for the Kerberos KDC. The fix is in 0.26, which
-    # sspi 0.21 can't use yet.
+    # sspi 0.24 can't use yet.
     { id = "RUSTSEC-2026-0119", reason = "only our own one-name queries are encoded; fix needs sspi to move to hickory 0.26" },
 
     # hickory-proto 0.25: the fixes for the advisories below are only in hickory 0.26.2, and
@@ -57,11 +57,4 @@ ignore = [
     { id = "RUSTSEC-2026-0549", reason = "DNSSEC validation is not enabled" },
     { id = "RUSTSEC-2026-0550", reason = "DNSSEC validation is not enabled" },
     { id = "RUSTSEC-2026-0551", reason = "DNSSEC validation is not enabled" },
-
-    # curve25519-dalek: wrong scalar multiplication results in the AVX-512 backend. In
-    # 5.0.0-rc.1 that backend needs nightly Rust and `--cfg
-    # curve25519_dalek_backend="unstable_avx512"`; we build on stable without it. We also only
-    # get the crate through x25519-dalek (via picky and sspi), whose x-only multiplication is
-    # unaffected. Fixed in 5.1.0.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is not enabled; x25519-dalek is unaffected" },
 ]

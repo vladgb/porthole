@@ -166,7 +166,7 @@ fn build_config(args: &Args, username: String, password: String, domain: Option<
         // With NLA, CredSSP runs over TLS (PROTOCOL_HYBRID); without it, request PROTOCOL_SSL.
         enable_tls: args.no_nla,
         enable_credssp: !args.no_nla,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
@@ -185,10 +185,28 @@ fn build_config(args: &Args, username: String, password: String, domain: Option<
         request_data: None,
         // Log on with the supplied credentials instead of showing the server login screen (mstsc does the same).
         autologon: true,
+        #[expect(
+            deprecated,
+            reason = "replaced by `audio_playback_mode`, but still has to be filled in"
+        )]
         enable_audio_playback: false,
-        enable_gfx: false,
+        audio_playback_mode: Some(connector::AudioPlaybackMode::Disabled),
+        redirect_multiple_audio_devices: false,
+        support_dyn_vc_gfx_protocol: false,
+        remote_application_mode: true,
+        rail_support_level: ironrdp::pdu::rdp::capability_sets::RailSupportLevel::SUPPORTED
+            | ironrdp::pdu::rdp::capability_sets::RailSupportLevel::HANDSHAKE_EX_SUPPORTED,
+        enable_standard_rdp_security: false,
+        connection_type: ironrdp::pdu::gcc::ConnectionType::Lan,
+        rdp_version: ironrdp::pdu::gcc::RdpVersion::V5_PLUS,
+        relative_mouse_input: false,
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        dynamic_time_zone: None,
         enable_audio_capture: false,
-        enable_rail: true,
         // Uncompressed, so the windowing orders can be read straight off the wire.
         compression_type: None,
         pointer_software_rendering: true,
@@ -241,7 +259,7 @@ fn connect(
         .0
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(250)))?;
-    Ok((result, framed))
+    Ok((result.into_connected()?, framed))
 }
 
 /// Runs the active stage until the windows have settled or `limit` elapses.
@@ -321,7 +339,7 @@ fn run(
             }
         }
 
-        let outputs = match stage.process(image, action, &payload) {
+        let outputs = match stage.process(image, action, &payload, framed.last_read_at()) {
             Ok(outputs) => outputs,
             Err(e) => {
                 // E.g. a Logon Errors Info whose type is an NTSTATUS, which IronRDP can't decode.
@@ -422,7 +440,8 @@ fn tls_upgrade(
     stream: TcpStream,
     host: &str,
 ) -> anyhow::Result<(rustls::StreamOwned<rustls::ClientConnection, TcpStream>, Vec<u8>)> {
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder_with_provider(danger::provider())
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(danger::AcceptAnyCertificate))
         .with_no_client_auth();
@@ -481,7 +500,7 @@ mod danger {
     #[derive(Debug)]
     pub(super) struct AcceptAnyCertificate;
 
-    fn provider() -> std::sync::Arc<CryptoProvider> {
+    pub(super) fn provider() -> std::sync::Arc<CryptoProvider> {
         CryptoProvider::get_default()
             .cloned()
             .unwrap_or_else(|| std::sync::Arc::new(crypto::aws_lc_rs::default_provider()))

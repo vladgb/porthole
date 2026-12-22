@@ -77,11 +77,7 @@ impl RdpsndClientHandler for PipeWireOutput {
         &FORMATS
     }
 
-    fn wave(&mut self, format_no: usize, _ts: u32, data: Cow<'_, [u8]>) {
-        let Some(format) = FORMATS.get(format_no) else {
-            warn!(format_no, "Audio in a format we didn't offer");
-            return;
-        };
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
         if self.player.as_ref().is_some_and(|p| p.rate != format.n_samples_per_sec) {
             self.close();
         }

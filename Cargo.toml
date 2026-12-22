@@ -50,21 +50,21 @@ porthole-gateway = { path = "crates/porthole-gateway" }
 porthole-audio = { path = "crates/porthole-audio" }
 porthole-camera = { path = "crates/porthole-camera" }
 
-# RDP stack. sspi/x509-cert are pinned to the versions ironrdp-connector 0.10 uses.
-ironrdp = { version = "0.17", features = ["core", "connector", "session", "graphics", "pdu", "input", "svc", "dvc", "cliprdr", "displaycontrol", "rdpsnd", "rdpdr"] }
-ironrdp-blocking = "0.10"
-ironrdp-tokio = "0.10"
-ironrdp-tls = { version = "0.2", features = ["rustls"] }
-sspi = { version = "0.21", features = ["network_client", "dns_resolver"] }
+# RDP stack. sspi/x509-cert are pinned to the versions ironrdp-connector 0.14 uses.
+ironrdp = { version = "0.19", features = ["core", "connector", "session", "graphics", "pdu", "input", "svc", "dvc", "cliprdr", "displaycontrol", "rdpsnd", "rdpdr"] }
+ironrdp-blocking = "0.14"
+ironrdp-tokio = "0.14"
+ironrdp-tls = { version = "0.3", features = ["rustls"] }
+sspi = { version = "0.24", features = ["network_client", "dns_resolver"] }
 url = "2"
 tokio-rustls = "0.26"
 rustls-native-certs = "0.8"
 x509-cert = { version = "0.3", features = ["std"] }
 sha2 = "0.11"
-ironrdp-egfx = "0.3"
+ironrdp-egfx = "0.6"
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
-ironrdp-rdpsnd = "0.9"
-ironrdp-cliprdr-format = "0.3"
+ironrdp-rdpsnd = "0.12"
+ironrdp-cliprdr-format = "0.3.1"
 pipewire = { version = "0.10", features = ["v0_3_49"] }
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "camera"] }
 
@@ -100,8 +100,7 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 
-# Local patches to upstream crates; see vendor/README.md.
+
+# Local patches to upstream crates (see vendor/README.md).
 [patch.crates-io]
-ironrdp-connector = { path = "vendor/ironrdp-connector" }
-ironrdp-rdpsnd = { path = "vendor/ironrdp-rdpsnd" }
 ironrdp-pdu = { path = "vendor/ironrdp-pdu" }

@@ -1,8 +1,8 @@
 //! Graphics Pipeline (MS-RDPEGFX): H.264 and the other EGFX codecs.
 //!
-//! `ironrdp-egfx` negotiates capabilities, tracks frames and decodes AVC420 (H.264, through
-//! OpenH264 loaded at run time). Everything else lands here: the server draws into off-screen
-//! surfaces (codec bitmaps, solid fills, copies, a bitmap cache) and maps surfaces onto the
+//! `ironrdp-egfx` negotiates capabilities, tracks frames and decodes every codec (H.264 through
+//! OpenH264 loaded at run time). The drawing lands here: the server draws into off-screen
+//! surfaces (decoded bitmaps, solid fills, copies, a bitmap cache) and maps surfaces onto the
 //! desktop. Surfaces are kept as BGRX buffers; mapped surfaces are composited into a
 //! desktop-sized image, which is handed to the shared [`Framebuffer`] at the end of each frame.
 //!
@@ -12,19 +12,16 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use ironrdp::graphics::clearcodec::ClearCodecDecoder;
-use ironrdp::graphics::progressive::ProgressiveDecoder;
-use ironrdp::graphics::rdp6::BitmapStreamDecoder;
+use ironrdp::core::impl_as_any;
+use ironrdp::dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
+use ironrdp::pdu::PduResult;
 use ironrdp::pdu::geometry::{ExclusiveRectangle, Rectangle as _};
-use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineHandler, Surface as SurfaceInfo};
+use ironrdp_egfx::client::{BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface as SurfaceInfo};
 use ironrdp_egfx::decode::H264Decoder;
 use ironrdp_egfx::pdu::{
-    Avc444BitmapStream, CapabilitiesV10Flags, CapabilitiesV107Flags, Encoding, MapSurfaceToScaledOutputPdu,
-    MapSurfaceToWindowPdu,
-};
-use ironrdp_egfx::pdu::{
-    CacheToSurfacePdu, CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet, Codec1Type, EvictCacheEntryPdu,
-    GfxPdu, SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface1Pdu, WireToSurface2Pdu,
+    CacheToSurfacePdu, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV107Flags,
+    CapabilitySet, Codec1Type, EvictCacheEntryPdu, GfxPdu, MapSurfaceToScaledOutputPdu, MapSurfaceToWindowPdu,
+    SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu,
 };
 use tracing::{debug, info, trace, warn};
 
@@ -80,15 +77,56 @@ struct Cached {
     data: Vec<u8>,
 }
 
+/// The graphics channel: IronRDP's client, drawing through [`GfxOutput`].
+///
+/// The client also composites everything into surfaces of its own, and the session paints those
+/// over its desktop image when it finds a `GraphicsPipelineClient` among the channels. Wrapped,
+/// it isn't found, so only `GfxOutput` draws; its output is thrown away here instead.
+pub(crate) struct GraphicsChannel(GraphicsPipelineClient);
+
+impl_as_any!(GraphicsChannel);
+
+impl GraphicsChannel {
+    pub(crate) fn new(output: GfxOutput, h264: Option<Box<dyn H264Decoder>>) -> Self {
+        // Windows encodes each surface (one per monitor) as an H.264 stream of its own.
+        Self(GraphicsPipelineClient::new(Box::new(output), h264).with_h264_decoder_factory(Box::new(h264::decoder)))
+    }
+}
+
+impl DvcProcessor for GraphicsChannel {
+    fn channel_name(&self) -> &str {
+        self.0.channel_name()
+    }
+
+    fn max_message_size(&self) -> Option<usize> {
+        self.0.max_message_size()
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        self.0.start(channel_id)
+    }
+
+    fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let replies = self.0.process(channel_id, payload);
+        drop(self.0.drain_output());
+        drop(self.0.drain_window_updates());
+        let _ = self.0.take_output_reset();
+        replies
+    }
+
+    fn close(&mut self, channel_id: u32) {
+        self.0.close(channel_id);
+    }
+}
+
+impl DvcClientProcessor for GraphicsChannel {}
+
 pub(crate) struct GfxOutput {
     framebuffer: Framebuffer,
     windows: WindowImages,
     /// H.264 can be decoded; otherwise Windows is told to use its other codecs.
     avc: bool,
     events: async_channel::Sender<SessionEvent>,
-    /// AVC444 decoders: Windows encodes each surface (one per monitor) as its own H.264 stream.
-    /// (AVC420 is decoded by IronRDP, with one decoder.)
-    h264: HashMap<u16, Box<dyn H264Decoder>>,
     width: u32,
     height: u32,
     /// The composited desktop, BGRX.
@@ -96,9 +134,6 @@ pub(crate) struct GfxOutput {
     dirty: Vec<Rect>,
     surfaces: HashMap<u16, Surface>,
     cache: HashMap<u16, Cached>,
-    clear: ClearCodecDecoder,
-    planar: BitmapStreamDecoder,
-    progressive: ProgressiveDecoder,
     scratch: Vec<u8>,
 }
 
@@ -114,16 +149,12 @@ impl GfxOutput {
             windows,
             avc,
             events,
-            h264: HashMap::new(),
             width: 0,
             height: 0,
             desktop: Vec::new(),
             dirty: Vec::new(),
             surfaces: HashMap::new(),
             cache: HashMap::new(),
-            clear: ClearCodecDecoder::new(),
-            planar: BitmapStreamDecoder::default(),
-            progressive: ProgressiveDecoder::new(),
             scratch: Vec::new(),
         }
     }
@@ -197,27 +228,25 @@ impl GfxOutput {
         });
     }
 
-    /// The Alpha codec (MS-RDPEGFX 2.2.4.3): transparency for a rectangle of an ARGB surface,
-    /// raw or run-length encoded. Only the alpha bytes change.
-    fn decode_alpha(&mut self, pdu: &WireToSurface1Pdu) {
-        let rect = &pdu.destination_rectangle;
+    /// The Alpha codec (MS-RDPEGFX 2.2.4.3): transparency for a rectangle of an ARGB surface.
+    /// Only the alpha bytes change.
+    fn set_alpha(&mut self, surface_id: u16, rect: &ExclusiveRectangle, rgba: &[u8]) {
+        let Some(surface) = self.surfaces.get_mut(&surface_id) else {
+            return;
+        };
         let (x, y) = (u32::from(rect.left), u32::from(rect.top));
         let (width, height) = (u32::from(rect.width()), u32::from(rect.height()));
-        let Some(values) = alpha_values(&pdu.bitmap_data, width as usize * height as usize) else {
-            warn!(surface_id = pdu.surface_id, "Malformed Alpha codec data");
-            return;
-        };
-        let Some(surface) = self.surfaces.get_mut(&pdu.surface_id) else {
-            return;
-        };
-        surface.alpha_seen = true;
         let w = width.min(surface.width.saturating_sub(x));
         let h = height.min(surface.height.saturating_sub(y));
+        if w == 0 || h == 0 || rgba.len() < (width * height * 4) as usize {
+            return;
+        }
+        surface.alpha_seen = true;
         for row in 0..h {
             for col in 0..w {
-                let src = (row * width + col) as usize;
+                let src = ((row * width + col) * 4 + 3) as usize;
                 let dst = (((y + row) * surface.width + x + col) * 4 + 3) as usize;
-                surface.data[dst] = values[src];
+                surface.data[dst] = rgba[src];
             }
         }
         if surface.window.is_some() {
@@ -247,165 +276,6 @@ impl GfxOutput {
         }
         Some(Cached { width, height, data })
     }
-
-    fn decode_wire_to_surface1(&mut self, pdu: &WireToSurface1Pdu) {
-        let rect = &pdu.destination_rectangle;
-        let (x, y) = (u32::from(rect.left), u32::from(rect.top));
-        let (width, height) = (rect.width(), rect.height());
-        let mut bgrx = std::mem::take(&mut self.scratch);
-        let decoded = match pdu.codec_id {
-            Codec1Type::ClearCodec => match self.clear.decode(&pdu.bitmap_data, width, height) {
-                Ok(bgra) => {
-                    bgrx = bgra;
-                    true
-                }
-                Err(e) => {
-                    warn!(error = %e, "ClearCodec decode failed");
-                    false
-                }
-            },
-            Codec1Type::Avc444 | Codec1Type::Avc444v2 => match self.decode_avc444(pdu, &mut bgrx) {
-                Ok(decoded) => decoded,
-                Err(e) => {
-                    warn!(error = %e, "AVC444 decode failed");
-                    false
-                }
-            },
-            Codec1Type::Planar => {
-                let mut rgb = Vec::new();
-                match self.planar.decode_bitmap_stream_to_rgb24(
-                    &pdu.bitmap_data,
-                    &mut rgb,
-                    usize::from(width),
-                    usize::from(height),
-                ) {
-                    Ok(()) => {
-                        bgrx.clear();
-                        bgrx.extend(rgb.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [b, g, r, 0xFF]));
-                        true
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Planar decode failed");
-                        false
-                    }
-                }
-            }
-            Codec1Type::Alpha => {
-                self.decode_alpha(pdu);
-                false
-            }
-            other => {
-                debug!(codec = ?other, "Unsupported EGFX codec");
-                false
-            }
-        };
-        if decoded {
-            self.blit(
-                pdu.surface_id,
-                Rect {
-                    x,
-                    y,
-                    width: u32::from(width),
-                    height: u32::from(height),
-                },
-                &bgrx,
-                Pixels::Colour,
-            );
-        }
-        self.scratch = bgrx;
-    }
-
-    /// AVC444 sends a regular 4:2:0 picture (the main view) plus extra chroma in a second stream.
-    /// Showing the main view gives AVC420 quality; chroma-only updates are skipped.
-    fn decode_avc444(&mut self, pdu: &WireToSurface1Pdu, bgrx: &mut Vec<u8>) -> Result<bool, String> {
-        let stream = ironrdp::core::decode::<Avc444BitmapStream<'_>>(&pdu.bitmap_data).map_err(|e| e.to_string())?;
-        if stream.encoding == Encoding::CHROMA {
-            return Ok(false);
-        }
-        let decoder = match self.h264.entry(pdu.surface_id) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert(h264::decoder().ok_or("OpenH264 isn't available")?)
-            }
-        };
-        let frame = decoder.decode(stream.stream1.data).map_err(|e| e.to_string())?;
-        let rect = &pdu.destination_rectangle;
-        let (width, height) = (usize::from(rect.width()), usize::from(rect.height()));
-        let frame_width = frame.width() as usize;
-        if frame_width < width || (frame.height() as usize) < height {
-            return Err("decoded picture smaller than its rectangle".to_owned());
-        }
-        bgrx.clear();
-        for row in frame.data().chunks_exact(frame_width * 4).take(height) {
-            bgrx.extend(
-                row[..width * 4]
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|&[r, g, b, _]| [b, g, r, 0xFF]),
-            );
-        }
-        Ok(true)
-    }
-
-    fn decode_progressive(&mut self, pdu: &WireToSurface2Pdu) {
-        let Some(surface) = self.surfaces.get(&pdu.surface_id) else {
-            return;
-        };
-        let (width, height) = (surface.width as u16, surface.height as u16);
-        let tiles = match self
-            .progressive
-            .decode_bitmap(pdu.codec_context_id, width, height, &pdu.bitmap_data)
-        {
-            Ok(tiles) => tiles,
-            Err(e) => {
-                warn!(error = %e, "Progressive decode failed");
-                return;
-            }
-        };
-        let mut bgrx = std::mem::take(&mut self.scratch);
-        for tile in tiles {
-            rgba_to_bgrx(&tile.pixels, &mut bgrx);
-            let (x, y) = (u32::from(tile.x_idx) * 64, u32::from(tile.y_idx) * 64);
-            self.blit(
-                pdu.surface_id,
-                Rect {
-                    x,
-                    y,
-                    width: 64,
-                    height: 64,
-                },
-                &bgrx,
-                Pixels::Colour,
-            );
-        }
-        self.scratch = bgrx;
-    }
-}
-
-/// The `count` alpha values of an Alpha codec bitmap: the "AL" signature, a compressed flag,
-/// then raw bytes or runs of (value, length) with 8-, 16- or 32-bit lengths.
-fn alpha_values(data: &[u8], count: usize) -> Option<Vec<u8>> {
-    let mut r = crate::rail_orders::Reader::new(data);
-    if r.u16()? != 0x414C {
-        return None;
-    }
-    if r.u16()? == 0 {
-        return r.take(count).map(<[u8]>::to_vec);
-    }
-    let mut values = Vec::with_capacity(count);
-    while values.len() < count {
-        let value = r.u8()?;
-        let mut run = usize::from(r.u8()?);
-        if run == 0xFF {
-            run = usize::from(r.u16()?);
-            if run == 0xFFFF {
-                run = usize::try_from(r.u32()?).ok()?;
-            }
-        }
-        values.extend(std::iter::repeat_n(value, run.min(count - values.len())));
-    }
-    Some(values)
 }
 
 fn rgba_to_bgrx(rgba: &[u8], out: &mut Vec<u8>) {
@@ -416,8 +286,7 @@ fn rgba_to_bgrx(rgba: &[u8], out: &mut Vec<u8>) {
 impl GraphicsPipelineHandler for GfxOutput {
     fn capabilities(&self) -> Vec<CapabilitySet> {
         // Windows only uses H.264 with version 10+ clients, and with "thin client" set it uses it
-        // for screen content too instead of the progressive codec. AVC444 is shown from its main
-        // view.
+        // for screen content too instead of the progressive codec.
         if !self.avc {
             // RemoteApp without H.264. Version 8.0 keeps Windows to codecs decoded reliably here
             // (Planar, ClearCodec, Alpha): from 8.1 on it also uses the progressive codec.
@@ -461,8 +330,6 @@ impl GraphicsPipelineHandler for GfxOutput {
     }
 
     fn on_surface_created(&mut self, surface: &SurfaceInfo) {
-        // A new surface starts a new H.264 stream.
-        self.h264.remove(&surface.id);
         let (width, height) = (u32::from(surface.width), u32::from(surface.height));
         self.surfaces.insert(
             surface.id,
@@ -485,7 +352,6 @@ impl GraphicsPipelineHandler for GfxOutput {
                 windows.remove(&window);
             }
         }
-        self.h264.remove(&surface_id);
     }
 
     fn on_map_surface_to_window(&mut self, pdu: &MapSurfaceToWindowPdu) {
@@ -530,6 +396,7 @@ impl GraphicsPipelineHandler for GfxOutput {
         self.composite(surface_id, 0, 0, width, height);
     }
 
+    /// Called after `on_surface_mapped`, which already placed the surface.
     fn on_map_surface_to_scaled_output(&mut self, pdu: &MapSurfaceToScaledOutputPdu) {
         let Some(surface) = self.surfaces.get(&pdu.surface_id) else {
             return;
@@ -540,10 +407,13 @@ impl GraphicsPipelineHandler for GfxOutput {
                 "Scaled surface mapping isn't supported; showing it unscaled"
             );
         }
-        self.on_surface_mapped(pdu.surface_id, pdu.output_origin_x, pdu.output_origin_y);
     }
 
     fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        if update.codec_id == Codec1Type::Alpha {
+            self.set_alpha(update.surface_id, &update.destination_rectangle, &update.data);
+            return;
+        }
         let rect = &update.destination_rectangle;
         let mut bgrx = std::mem::take(&mut self.scratch);
         rgba_to_bgrx(&update.data, &mut bgrx);
@@ -656,15 +526,8 @@ impl GraphicsPipelineHandler for GfxOutput {
         self.cache.remove(&pdu.cache_slot);
     }
 
-    fn on_wire_to_surface2(&mut self, pdu: &WireToSurface2Pdu) {
-        self.decode_progressive(pdu);
-    }
-
     fn on_unhandled_pdu(&mut self, pdu: &GfxPdu) {
-        match pdu {
-            GfxPdu::WireToSurface1(pdu) => self.decode_wire_to_surface1(pdu),
-            other => trace!(pdu = ?std::mem::discriminant(other), "Unhandled EGFX PDU"),
-        }
+        trace!(pdu = ?std::mem::discriminant(pdu), "Unhandled EGFX PDU");
     }
 
     fn on_close(&mut self) {
@@ -849,24 +712,6 @@ mod tests {
     }
 
     #[test]
-    fn decodes_alpha_codec_data() {
-        // Raw.
-        assert_eq!(alpha_values(&[0x4C, 0x41, 0, 0, 1, 2, 3], 3), Some(vec![1, 2, 3]));
-        // Runs with 8-, 16- and 32-bit lengths.
-        let mut rle = vec![
-            0x4C, 0x41, 1, 0, 0xFF, 2, 0x00, 0xFF, 0x2C, 0x01, 0x80, 0xFF, 0xFF, 0xFF,
-        ];
-        rle.extend_from_slice(&3u32.to_le_bytes());
-        let values = alpha_values(&rle, 2 + 300 + 3).unwrap();
-        assert_eq!(&values[..3], [0xFF, 0xFF, 0x00]);
-        assert_eq!(values[301], 0x00);
-        assert_eq!(&values[302..], [0x80; 3]);
-        // Wrong signature, too short.
-        assert_eq!(alpha_values(&[0, 0, 0, 0], 0), None);
-        assert_eq!(alpha_values(&[0x4C, 0x41, 1, 0, 5], 2), None);
-    }
-
-    #[test]
     fn colour_keeps_transparency_once_set() {
         let mut gfx = output();
         // Before any Alpha codec data, colour is opaque.
@@ -882,13 +727,9 @@ mod tests {
             Pixels::Colour,
         );
         assert_eq!(&gfx.surfaces[&1].data[..4], [1, 2, 3, 0xFF]);
-        gfx.decode_alpha(&WireToSurface1Pdu {
-            surface_id: 1,
-            codec_id: Codec1Type::Alpha,
-            pixel_format: ironrdp_egfx::pdu::PixelFormat::ARgb,
-            destination_rectangle: rect(0, 0, 1, 1),
-            bitmap_data: vec![0x4C, 0x41, 0, 0, 0x40],
-        });
+        // The Alpha codec sets transparency only, whatever colour comes with it.
+        gfx.set_alpha(1, &rect(0, 0, 1, 1), &[0xAA, 0xBB, 0xCC, 0x40]);
+        assert_eq!(&gfx.surfaces[&1].data[..4], [1, 2, 3, 0x40]);
         gfx.blit(
             1,
             Rect {
@@ -914,5 +755,109 @@ mod tests {
             Pixels::Copy,
         );
         assert_eq!(gfx.surfaces[&1].data[3], 0x10);
+    }
+    fn send(channel: &mut GraphicsChannel, pdu: GfxPdu) -> usize {
+        let bytes = ironrdp::core::encode_vec(&pdu).unwrap();
+        let bytes = ironrdp::graphics::zgfx::wrap_uncompressed(&bytes);
+        channel.process(1, &bytes).unwrap().len()
+    }
+
+    #[test]
+    fn h264_reaches_the_framebuffer() {
+        use ironrdp_egfx::pdu::{
+            Avc420BitmapStream, Avc444BitmapStream, CapabilitiesConfirmPdu, CreateSurfacePdu, Encoding, EndFramePdu,
+            MapSurfaceToOutputPdu, PixelFormat, QuantQuality, ResetGraphicsPdu, StartFramePdu, Timestamp,
+            WireToSurface1Pdu,
+        };
+
+        // Red in full-range BT.709: 4:2:0 and, as the main view alone, 4:4:4.
+        let Some(picture) = h264::encode_solid(64, 64, (54, 99, 255)) else {
+            eprintln!("skipped: OpenH264 2.6 isn't installed");
+            return;
+        };
+        for codec_id in [Codec1Type::Avc420, Codec1Type::Avc444, Codec1Type::Avc444v2] {
+            let (events, _receiver) = async_channel::unbounded();
+            let framebuffer = Framebuffer::default();
+            let output = GfxOutput::new(framebuffer.clone(), WindowImages::default(), events, true);
+            let mut channel = GraphicsChannel::new(output, h264::decoder());
+            channel.start(1).unwrap();
+            let caps = CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
+            };
+            let confirm = CapabilitiesConfirmPdu::from_typed(&caps);
+            send(&mut channel, GfxPdu::CapabilitiesConfirm(confirm));
+            send(
+                &mut channel,
+                GfxPdu::ResetGraphics(ResetGraphicsPdu {
+                    width: 64,
+                    height: 64,
+                    monitors: Vec::new(),
+                }),
+            );
+            send(
+                &mut channel,
+                GfxPdu::CreateSurface(CreateSurfacePdu {
+                    surface_id: 1,
+                    width: 64,
+                    height: 64,
+                    pixel_format: PixelFormat::XRgb,
+                }),
+            );
+            send(
+                &mut channel,
+                GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                    surface_id: 1,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
+                }),
+            );
+            let start = StartFramePdu {
+                timestamp: Timestamp {
+                    milliseconds: 0,
+                    seconds: 0,
+                    minutes: 0,
+                    hours: 0,
+                },
+                frame_id: 1,
+            };
+            send(&mut channel, GfxPdu::StartFrame(start));
+            let stream = Avc420BitmapStream {
+                rectangles: vec![rect(0, 0, 64, 64)],
+                quant_qual_vals: vec![QuantQuality {
+                    quantization_parameter: 22,
+                    progressive: false,
+                    quality: 100,
+                }],
+                data: &picture,
+            };
+            let bitmap_data = if codec_id == Codec1Type::Avc420 {
+                ironrdp::core::encode_vec(&stream)
+            } else {
+                ironrdp::core::encode_vec(&Avc444BitmapStream {
+                    encoding: Encoding::LUMA,
+                    stream1: stream,
+                    stream2: None,
+                })
+            };
+            send(
+                &mut channel,
+                GfxPdu::WireToSurface1(WireToSurface1Pdu {
+                    surface_id: 1,
+                    codec_id,
+                    pixel_format: PixelFormat::XRgb,
+                    destination_rectangle: rect(0, 0, 64, 64),
+                    bitmap_data: bitmap_data.unwrap(),
+                }),
+            );
+            // The frame is acknowledged and shown, and nothing is left for the session to draw.
+            assert_eq!(send(&mut channel, GfxPdu::EndFrame(EndFramePdu { frame_id: 1 })), 1);
+            assert!(channel.0.drain_output().is_empty());
+            framebuffer.take_damage(|damage| {
+                let pixel = &damage.data[..4];
+                for (got, want) in pixel.iter().zip([0, 0, 0xFF, 0xFF]) {
+                    assert!(got.abs_diff(want) <= 6, "{codec_id:?}: {pixel:?}");
+                }
+            });
+        }
     }
 }

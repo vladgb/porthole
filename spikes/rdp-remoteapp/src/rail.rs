@@ -124,6 +124,15 @@ impl SvcProcessor for RailChannel {
         ChannelName::from_utf8("rail").expect("valid channel name")
     }
 
+    /// Windows ignores the request to start the program without these.
+    fn channel_options(&self) -> ironrdp::pdu::gcc::ChannelOptions {
+        use ironrdp::pdu::gcc::ChannelOptions;
+        ChannelOptions::INITIALIZED
+            | ChannelOptions::ENCRYPT_RDP
+            | ChannelOptions::COMPRESS_RDP
+            | ChannelOptions::SHOW_PROTOCOL
+    }
+
     fn process(&mut self, payload: &[u8]) -> PduResult<Vec<SvcMessage>> {
         let mut r = Reader::new(payload);
         let (Some(order_type), Some(order_length)) = (r.u16(), r.u16()) else {
