@@ -1,6 +1,7 @@
 //! One window per session: remote display, input, full screen, disconnect handling.
 
 mod clipboard;
+mod cursor;
 mod input;
 mod keys;
 mod monitors;
@@ -887,31 +888,31 @@ fn set_pointer(state: &State, pointer: PointerEvent) {
         PointerEvent::Hidden => set_cursor(state, gdk::Cursor::from_name("none", None).as_ref()),
         // Wayland doesn't let clients warp the pointer.
         PointerEvent::Position { .. } => {}
-        PointerEvent::Bitmap(bitmap) => {
-            let (w, h) = (usize::from(bitmap.width), usize::from(bitmap.height));
-            if w == 0 || h == 0 || bitmap.bitmap_data.len() < w * h * 4 {
-                warn!(
-                    w,
-                    h,
-                    len = bitmap.bitmap_data.len(),
-                    "Ignoring malformed pointer bitmap"
-                );
-                return;
-            }
-            let bytes = glib::Bytes::from(&bitmap.bitmap_data[..w * h * 4]);
-            let texture = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8, &bytes, w * 4);
-            let cursor =
-                gdk::Cursor::from_texture(&texture, i32::from(bitmap.hotspot_x), i32::from(bitmap.hotspot_y), None);
-            set_cursor(state, Some(&cursor));
-        }
+        PointerEvent::Bitmap(bitmap) => match cursor::from_pointer(&bitmap, remote_scale(state)) {
+            Some(cursor) => set_cursor(state, Some(&cursor)),
+            None => warn!(
+                width = bitmap.width,
+                height = bitmap.height,
+                len = bitmap.bitmap_data.len(),
+                "Ignoring malformed pointer bitmap"
+            ),
+        },
+    }
+}
+
+/// Remote desktop pixels per logical pixel. A RemoteApp session keeps the scale it started with.
+fn remote_scale(state: &State) -> f64 {
+    match state.window.surface() {
+        Some(surface) if state.program.is_none() => surface.scale(),
+        _ => f64::from(state.desktop.scale) / 100.0,
     }
 }
 
 fn set_cursor(state: &State, cursor: Option<&gdk::Cursor>) {
     remote_app::cursor_changed(state, cursor);
-    state.picture.set_cursor(cursor);
+    cursor::apply(&state.picture, cursor);
     for view in state.extra_views.borrow().iter().chain(&remote_app::views(state)) {
-        view.picture.set_cursor(cursor);
+        cursor::apply(&view.picture, cursor);
     }
 }
 

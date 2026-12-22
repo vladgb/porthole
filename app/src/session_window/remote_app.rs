@@ -626,7 +626,7 @@ fn attach_resize_edges(state: &State, view: &Rc<ExtraView>) {
                 }
                 None if on_edge.replace(false) => {
                     if let Some(state) = weak_state.upgrade() {
-                        picture.set_cursor(state.apps.cursor.borrow().as_ref());
+                        super::cursor::apply(&picture, state.apps.cursor.borrow().as_ref());
                     }
                 }
                 None => {}
